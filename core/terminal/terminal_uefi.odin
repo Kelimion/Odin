@@ -6,7 +6,7 @@ import "base:runtime"
 import "core:os"
 
 _is_terminal :: proc "contextless" (f: ^os.File) -> bool {
-	return os.is_tty(f)
+	return false
 }
 
 _get_terminal_size :: proc "contextless" () -> (width, height: int, ok: bool) {
@@ -20,3 +20,7 @@ _init_terminal :: proc "contextless" () {
 }
 
 _fini_terminal :: proc "contextless" () { }
+
+_set_termination_handler :: proc(handler: Termination_Handler, user_data: rawptr) -> bool {
+	return false
+}
