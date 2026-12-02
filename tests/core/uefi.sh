@@ -2,19 +2,30 @@
 set -eu
 
 cd "$(dirname "$0")/../.."
-FLAGS="-build-mode:test -target:uefi_amd64 -vet -vet-tabs -strict-style -vet-style -warnings-as-errors -disallow-do -define:ODIN_TEST_FANCY=false -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+FLAGS="-build-mode:test -target:uefi_amd64 -o:speed -vet -vet-tabs -strict-style -vet-style -warnings-as-errors -disallow-do -define:ODIN_TEST_FANCY=false -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 TIMEOUT="${UEFI_TIMEOUT:-300}"
+JOBS="${UEFI_JOBS:-4}"
 QEMU="${QEMU:-qemu-system-x86_64}"
 
-NORMAL_PACKAGES="
-	archive/sevenz
-	archive/tar
+PACKAGES="
+	sys/info
+	compress
 	archive/zip
+	archive/sevenz
+	slice
+	math/big
+	encoding/json/differential
+	crypto/wycheproof
+	diff
+	odin
+	crypto
+	archive/tar
 	bytes
 	container
 	crypto/bigint
+	crypto/noise
 	crypto/x509
-	diff
+	crypto/x509_limbo
 	encoding/asn1
 	encoding/base32
 	encoding/base64
@@ -26,7 +37,6 @@ NORMAL_PACKAGES="
 	encoding/hxa
 	encoding/ini
 	encoding/json
-	encoding/json/differential
 	encoding/json/user_unmarshaler
 	encoding/pem
 	encoding/uuid
@@ -36,14 +46,12 @@ NORMAL_PACKAGES="
 	fmt
 	hash
 	io
-	math/big
 	math/big_cutoffs
 	math/bits
 	math/fixed
 	math/linalg/hlsl
 	math/noise
 	mem
-	odin
 	os
 	path/filepath
 	reflect
@@ -52,7 +60,6 @@ NORMAL_PACKAGES="
 	sort
 	strconv
 	strings
-	sys/info
 	sys/uefi
 	terminal/ansi
 	text/edit
@@ -62,15 +69,6 @@ NORMAL_PACKAGES="
 	text/scanner
 	time
 	unicode
-"
-
-SPEED_PACKAGES="
-	compress
-	crypto
-	crypto/noise
-	crypto/wycheproof
-	crypto/x509_limbo
-	slice
 "
 
 if [ -z "${OVMF_CODE:-}" ]; then
@@ -109,12 +107,9 @@ case "$ACCEL" in
 esac
 
 TEMP="$(mktemp -d)"
-QEMU_PID=""
-trap '[ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null; rm -rf "$TEMP"' EXIT
+trap 'kill $(jobs -p) $(cat "$TEMP"/*/qemu.pid 2>/dev/null) 2>/dev/null || true; rm -rf "$TEMP"' EXIT
 ROOT="$(pwd -P)"
-printf '@echo -off\r\nset TZDIR %s\\tests\\core\\assets\\TZif\r\nfs1:\r\nfs0:\\test.efi\r\nreset -s\r\n' "${ROOT//\//\\}" > "$TEMP/startup.nsh"
-cp "$OVMF_VARS" "$TEMP/vars.fd"
-chmod u+w "$TEMP/vars.fd"
+printf '@echo -off\r\nset TZDIR %s\\tests\\core\\assets\\TZif\r\nfs1:\r\necho ODIN_TEST_START\r\nfs0:\\test.efi\r\necho ODIN_TEST_END %%lasterror%%\r\nreset -s\r\n' "${ROOT//\//\\}" > "$TEMP/startup.nsh"
 
 mformat -i "$TEMP/assets.img" -C -F -T 2097152 -v ODINASSETS ::
 dir=""
@@ -125,97 +120,111 @@ done
 mmd -i "$TEMP/assets.img" "::$dir/tests"
 mcopy -s -i "$TEMP/assets.img" base core vendor examples "::$dir/"
 mcopy -s -i "$TEMP/assets.img" tests/core "::$dir/tests/"
-FAILED=""
 
 run_package() {
+	local dir="$2"
 	echo "tests/core/$1"
 	case " $(echo $SKIP_PACKAGES) " in
 		*" $1 "*) echo "  SKIP (no hardware acceleration)"; return 0;;
 	esac
-	rm -f "$TEMP/test.efi" "$TEMP/test.img" "$TEMP/test.log"
-	if ! ./odin build "tests/core/$1" $FLAGS $2 -out:"$TEMP/test.efi"; then
-		echo "  BUILD FAILED"
-		FAILED="$FAILED $1"
-		return 0
+	local start=$SECONDS
+	cp "$OVMF_VARS" "$dir/vars.fd"
+	chmod u+w "$dir/vars.fd"
+	local slim=""
+	if grep -qs ODIN_TEST_SLIM "tests/core/$1"/*.odin; then
+		slim="-define:ODIN_TEST_SLIM=true"
 	fi
-	mformat -i "$TEMP/test.img" -C -T 131072 -v ODINTEST ::
-	mcopy -i "$TEMP/test.img" "$TEMP/test.efi" "$TEMP/startup.nsh" ::/
+	if ! ./odin build "tests/core/$1" $FLAGS $slim -out:"$dir/test.efi"; then
+		echo "  BUILD FAILED"
+		return 1
+	fi
+	mformat -i "$dir/test.img" -C -T 131072 -v ODINTEST ::
+	mcopy -i "$dir/test.img" "$dir/test.efi" "$TEMP/startup.nsh" ::/
 	if [ -n "${UEFI_SHELL:-}" ]; then
-		mmd -i "$TEMP/test.img" ::/EFI ::/EFI/BOOT
-		mcopy -i "$TEMP/test.img" "$UEFI_SHELL" ::/EFI/BOOT/BOOTX64.EFI
+		mmd -i "$dir/test.img" ::/EFI ::/EFI/BOOT
+		mcopy -i "$dir/test.img" "$UEFI_SHELL" ::/EFI/BOOT/BOOTX64.EFI
 	fi
 
-	"$QEMU" -machine q35 -m 2048 $ACCEL -display none -monitor none -serial file:"$TEMP/test.log" -no-reboot -net none \
+	"$QEMU" -machine q35 -m 2048 $ACCEL -display none -monitor none -serial file:"$dir/test.log" -no-reboot -net none \
+		-d cpu_reset,guest_errors -D "$dir/qemu.log" -pidfile "$dir/qemu.pid" \
 		-device virtio-rng-pci \
 		-drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
-		-drive if=pflash,format=raw,file="$TEMP/vars.fd" \
-		-drive format=raw,file="$TEMP/test.img" \
-		-drive format=raw,file="$TEMP/assets.img" \
+		-drive if=pflash,format=raw,file="$dir/vars.fd" \
+		-drive if=virtio,format=raw,file="$dir/test.img" \
+		-drive if=virtio,format=raw,snapshot=on,file="$TEMP/assets.img" \
 		${UEFI_QEMU_FLAGS:-} &
-	QEMU_PID=$!
+	local qemu_pid=$!
 
-	result=TIMEOUT
+	local result=TIMEOUT
 	for _ in $(seq "$TIMEOUT"); do
 		sleep 1
-		if grep -q "ODIN_TEST_RESULT" "$TEMP/test.log" 2>/dev/null; then
+		if grep -q "ODIN_TEST_RESULT" "$dir/test.log" 2>/dev/null; then
 			result=DONE
 			break
 		fi
-		if grep -q "X64 Exception Type" "$TEMP/test.log" 2>/dev/null; then
+		if grep -q "X64 Exception Type" "$dir/test.log" 2>/dev/null; then
 			result=CRASH
 			break
 		fi
-		if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+		if ! kill -0 "$qemu_pid" 2>/dev/null; then
 			result=EXITED
 			break
 		fi
 	done
 	if [ "$result" = DONE ]; then
 		for _ in 1 2 3; do
-			kill -0 "$QEMU_PID" 2>/dev/null || break
+			kill -0 "$qemu_pid" 2>/dev/null || break
 			sleep 1
 		done
 	fi
-	kill "$QEMU_PID" 2>/dev/null || true
-	wait "$QEMU_PID" 2>/dev/null || true
-	QEMU_PID=""
+	kill "$qemu_pid" 2>/dev/null || true
+	local status=0
+	wait "$qemu_pid" 2>/dev/null || status=$?
 
-	line="$(grep -a "ODIN_TEST_RESULT" "$TEMP/test.log" | tr -d '\r' || true)"
+	local line
+	line="$(grep -a "ODIN_TEST_RESULT" "$dir/test.log" | tr -d '\r' || true)"
 	if [ "$result" = EXITED ] && [ -n "$line" ]; then
 		result=DONE
 	fi
 	if [ -n "$line" ]; then
-		echo "$line"
+		echo "$line in $((SECONDS - start)) s"
 	fi
 	if [ "$result" = DONE ]; then
 		case "$line" in
-			*" fail=0"*) return 0;;
+			*" fail=0"*)
+				if [ "$1" = sys/info ]; then cat "$dir/test.log"; echo; fi
+				return 0;;
 		esac
 		result=FAIL
 	fi
-	echo "  $result"
-	cat "$TEMP/test.log"
+	echo "  $result (QEMU exit status $status)"
+	cat "$dir/test.log"
 	echo
-	FAILED="$FAILED $1"
+	if [ -s "$dir/qemu.log" ]; then
+		echo "QEMU log:"
+		cat "$dir/qemu.log"
+	fi
+	return 1
 }
 
 if [ $# -gt 0 ]; then
-	for package in "$@"; do
-		case " $(echo $SPEED_PACKAGES) " in
-			*" $package "*) run_package "$package" -o:speed;;
-			*)              run_package "$package" "";;
-		esac
-	done
-else
-	for package in $NORMAL_PACKAGES; do
-		run_package "$package" ""
-	done
-	for package in $SPEED_PACKAGES; do
-		run_package "$package" -o:speed
-	done
+	PACKAGES="$*"
 fi
+for package in $PACKAGES; do
+	while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do
+		sleep 1
+	done
+	dir="$TEMP/${package//\//_}"
+	mkdir "$dir"
+	(
+		run_package "$package" "$dir" > "$dir/report" 2>&1 || echo "$package" > "$dir/failed"
+		cat "$dir/report"
+	) &
+done
+wait
 
+FAILED="$(cat "$TEMP"/*/failed 2>/dev/null | tr '\n' ' ')"
 if [ -n "$FAILED" ]; then
-	echo "Failed:$FAILED"
+	echo "Failed: $FAILED"
 	exit 1
 fi
