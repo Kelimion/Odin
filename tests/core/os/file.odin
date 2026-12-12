@@ -38,6 +38,9 @@ test_clone :: proc(t: ^testing.T) {
 
 @(test)
 test_open_file_can_be_renamed_and_removed :: proc(t: ^testing.T) {
+	when ODIN_OS == .UEFI {
+		return
+	}
 	dir, dir_err := os.make_directory_temp("", "odin-open-file-*", context.temp_allocator)
 	if dir_err != nil {
 		testing.fail_now(t, "could not create temporary directory")
